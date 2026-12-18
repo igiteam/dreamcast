@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flycast WASM — BIOS Check & CHD Loader</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f1115; color: #e6e8ef; margin: 0; padding: 24px; }
+    .wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
+    #dropzone {
+      border: 2px dashed #4b5563; border-radius: 12px; padding: 28px;
+      text-align: center; background: #161922; cursor: pointer;
+    }
+    #dropzone.dragover { border-color: #60a5fa; background: #1b2436; }
+    canvas { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 12px; display: block; }
+    pre {
+      background: #161922; border: 1px solid #262b3a; border-radius: 10px;
+      padding: 12px; max-height: 240px; overflow: auto; font-size: 12px;
+    }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    .pill { padding: 4px 10px; border-radius: 999px; background: #222736; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="row">
+      <span class="pill" id="coi-status">COI: checking...</span>
+      <span class="pill" id="bios-status">BIOS: loading...</span>
+      <span class="pill" id="rom-status">CHD: none</span>
+    </div>
+
+    <div id="dropzone">
+      <strong>Drop a Dreamcast .chd file here</strong> or click to pick one
+      <input type="file" id="file-input" accept=".chd,.gdi,.cdi,.cue" hidden />
+    </div>
+
+    <canvas id="canvas" width="1280" height="720"></canvas>
+    <pre id="log"></pre>
+  </div>
+
+  <script>
+    const logEl = document.getElementById("log");
+    const log = (msg) => {
+      const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
+      console.log(line);
+      logEl.textContent += line + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    };
+
+    const coiEl = document.getElementById("coi-status");
+    coiEl.textContent = `crossOriginIsolated: ${window.crossOriginIsolated}`;
+    if (!window.crossOriginIsolated) {
+      log("WARNING: Cross-origin isolation is false. Check netlify.toml COOP/COEP headers.");
+    }
+
+    const biosCache = new Map();
+
+    async function fetchOptional(path) {
+      const res = await fetch(path, { cache: "no-store" });
+      if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      biosCache.set(path.replace(/^\.\//, ""), buf);
+      return buf.byteLength;
+    }
+
+    function writeToEmscriptenFS(filename, bytes) {
+      const mod = window.Module;
+      if (!mod || !mod.FS) return false;
+      try {
+        mod.FS.mkdirTree("/system/dc");
+        mod.FS.writeFile(`/system/dc/${filename}`, bytes);
+        mod.FS.writeFile(`/${filename}`, bytes);
+        return true;
+      } catch (err) {
+        log(`FS write failed for ${filename}: ${err.message}`);
+        return false;
+      }
+    }
+
+    async function autoLoadBios() {
+      const biosStatus = document.getElementById("bios-status");
+      const targets = ["./dc_boot.bin", "./dc_flash.bin", "./dc_nvmem.bin"];
+      const loaded = [];
+
+      for (const path of targets) {
+        try {
+          const size = await fetchOptional(path);
+          loaded.push(`${path.slice(2)} (${size}B)`);
+          log(`Fetched ${path} (${size} bytes)`);
+        } catch (err) {
+          if (!path.endsWith("dc_nvmem.bin")) log(`Missing ${path}: ${err.message}`);
+        }
+      }
+
+      biosStatus.textContent = loaded.length ? `BIOS: ${loaded.join(", ")}` : "BIOS: failed";
+    }
+
+    async function handleGameFile(file) {
+      if (!file) return;
+      document.getElementById("rom-status").textContent = `CHD: ${file.name} (${(file.size / 1e6).toFixed(1)} MB)`;
+      log(`Staged ${file.name} (${file.size} bytes).`);
+
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (window.Module?.FS) {
+        window.Module.FS.mkdirTree("/roms");
+        window.Module.FS.writeFile(`/roms/${file.name}`, bytes);
+        log(`Wrote /roms/${file.name} to Emscripten FS.`);
+      } else {
+        log("Note: Raw flycast_libretro.js has no frontend harness attached; use EmulatorJS/libretro glue to call core entrypoints.");
+      }
+    }
+
+    const dropzone = document.getElementById("dropzone");
+    const fileInput = document.getElementById("file-input");
+    dropzone.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", (e) => handleGameFile(e.target.files[0]));
+    dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      handleGameFile(e.dataTransfer.files[0]);
+    });
+
+    window.Module = {
+      canvas: document.getElementById("canvas"),
+      print: (t) => log(t),
+      printErr: (t) => log(`ERR: ${t}`),
+      onRuntimeInitialized() {
+        log("Emscripten runtime initialized.");
+        for (const [name, bytes] of biosCache.entries()) {
+          if (writeToEmscriptenFS(name, bytes)) log(`Mounted BIOS -> /system/dc/${name}`);
+        }
+      }
+    };
+
+    (async () => {
+      await autoLoadBios();
+      const s = document.createElement("script");
+      s.src = "./flycast_libretro.js";
+      s.async = true;
+      s.onload = () => log("Loaded flycast_libretro.js");
+      s.onerror = () => log("flycast_libretro.js not found in build/ (BIOS prefetch test still works).");
+      document.body.appendChild(s);
+    })();
+  </script>
+</body>
+</html>
