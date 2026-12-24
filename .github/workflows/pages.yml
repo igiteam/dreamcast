@@ -1,0 +1,67 @@
+# Deploys igiteam/dreamcastweb (build/index.html) to https://igiteam.github.io/dreamcastweb/
+
+name: Pages
+
+on:
+  push:
+    branches: [main, wasm]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and upload
+    if: github.repository == 'igiteam/dreamcastweb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+        # Optional: to auto-enable Pages from scratch, pass a Personal Access Token
+        # stored in repo secrets (default GITHUB_TOKEN cannot enable Pages):
+        # with:
+        #   enablement: true
+        #   token: ${{ secrets.PAGES_PAT }}
+
+      - name: Verify build/index.html exists
+        run: |
+          test -f build/index.html || {
+            echo "::error::build/index.html not found"
+            exit 1
+          }
+          touch build/.nojekyll
+
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: github.repository == 'igiteam/dreamcastweb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deploy
+        uses: actions/deploy-pages@v4
